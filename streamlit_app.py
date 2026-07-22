@@ -1,210 +1,197 @@
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import duckdb
 from datetime import timedelta
 
-st.set_page_config(page_title="4G Full KPI Dashboard", layout="wide")
-st.title("📡 4G Full KPI Dashboard - All Columns")
+st.set_page_config(page_title="4G WPC Dashboard - Final Fix", layout="wide")
+st.title("📡 4G WPC Dashboard - Final Version")
 
-# ========== FULL KPI MAP DARI HEADER KAMU ==========
-KPI_GROUPS = {
-    "Traffic & Payload": [
-        "Total_Payload(GB)", "SQM_DL_Traffic_GB", "SQM_UL_Traffic_GB",
-        "L.Traffic.User.Avg", "L.Traffic.User.Max", "HX4_VoLTE Traffic (Erl)"
-    ],
-    "User & Accessibility": [
-        "SQM_RRC_Conn_User", "SQM_RRC_Setup_SR", "SQM_S1_Setup_SR", 
-        "SQM_ERAB_Setup_SR", "Availability", "Drop_Rate"
-    ],
-    "Throughput": [
-        "DL_User_Thp", "UL_User_Thp", "L.Thrp.bits.DL",
-        "SQM_User_DL_Thp_Mbps_Num", "SQM_User_UL_Thp_Mbps_Num"
-    ],
-    "Radio Quality": [
-        "SQM_CQI", "SQM_DL_SE", "SQM_Avg_TA", "Last_TTI_Ratio",
-        "DL BLER", "4G_UL BLER", "Uplink_Interference", "L.DLPwr.Max", "L.DLPwr.Avg"
-    ],
-    "PRB Utilization": [
-        "SQM_DL_PRB_Util_%", "SQM_UL_PRB_Util_%",
-        "L.ChMeas.PRB.DL.DtchUsed", "L.ChMeas.PRB.DL.DrbUsed.Avg"
-    ],
-    "MIMO & Rank": [
-        "Rank2", "L.ChMeas.RI.Rank1", "L.ChMeas.RI.Rank2", 
-        "L.ChMeas.RI.Rank3", "L.ChMeas.RI.Rank4", "QPSK"
-    ],
-    "Mobility": [
-        "HO_intra_Inter_sr", "SQM_Inter_Freq_HOSR", "SQM_Intra_Freq_HOSR",
-        "4G_Cell_CSFB Success Rate"
-    ],
-    "VoLTE": [
-        "SQM_VOLTE_Setup_SR", "SQM_VOLTE_Drop_Rate"
-    ]
+# ========== 1. KPI SESUAI REQUEST AWAL KAMU (DENGAN NUM/DEN YANG BENAR) ==========
+KPI_FORMULA = {
+    "Payload": "Total_Payload(GB)",
+    "RRC Connected User": "SQM_RRC_Conn_User",
+    "CQI": "CQI_Num_MOCN / CQI_Denum_MOCN",  # pakai Num/Den biar weighted
+    "SE": "SQM_DL_SE_Num / SQM_DL_SE_Den",
+    "DL User Throughput": "SQM_User_DL_Thp_Mbps_Num / SQM_User_DL_Thp_Mbps_Den",
+    "UL User Throughput": "SQM_User_UL_Thp_Mbps_Num / SQM_User_UL_Thp_Mbps_Den",
+    "TA Average": "SQM_Avg_TA_Num / SQM_Avg_TA_Den",
 }
 
-# Flatten untuk dropdown
-ALL_KPIS = []
-for group, kpis in KPI_GROUPS.items():
-    for kpi in kpis:
-        ALL_KPIS.append(f"{group} | {kpi}")
+# Fallback jika kolom Num/Den tidak ada, pakai kolom langsung
+KPI_FALLBACK = {
+    "Payload": ["Total_Payload(GB)", "SQM_DL_Traffic_GB"],
+    "RRC Connected User": ["SQM_RRC_Conn_User", "L.Traffic.User.Avg"],
+    "CQI": ["SQM_CQI", "CQI_Num_MOCN"],
+    "SE": ["SQM_DL_SE", "SQM_DL_SE_Num"],
+    "DL User Throughput": ["DL_User_Thp", "SQM_User_DL_Thp_Mbps_Num"],
+    "UL User Throughput": ["UL_User_Thp", "SQM_User_UL_Thp_Mbps_Num"],
+    "TA Average": ["SQM_Avg_TA", "SQM_Avg_TA_Num"]
+}
 
-@st.cache_data(show_spinner=False)
-def convert_csv_to_parquet_info():
-    return """
-    Jalankan di laptop untuk keep SEMUA kolom tapi tetap kecil:
-    
-    import pandas as pd
-    df = pd.read_csv('file_200mb.csv', low_memory=False)
-    
-    # Parquet akan kompres semua kolom numerik sangat baik
-    df.to_parquet('full_kpi.parquet', compression='zstd', compression_level=3)
-    # zstd paling bagus untuk all columns: 200MB CSV -> ~60-70MB Parquet
-    
-    # Cek size
-    import os
-    print(f"Original: {os.path.getsize('file_200mb.csv')/1024/1024:.1f} MB")
-    print(f"Parquet: {os.path.getsize('full_kpi.parquet')/1024/1024:.1f} MB")
-    """
+# ========== 2. LOAD DATA (FIX UNTUK FILE >200MB) ==========
+st.sidebar.header("📂 Data Source")
+source = st.sidebar.radio("Source", ["Upload Parquet", "Upload CSV", "Google Drive"])
 
-st.sidebar.header("📂 Load Data Full KPI")
-st.sidebar.code(convert_csv_to_parquet_info(), language="python")
+@st.cache_data(show_spinner=True)
+def load_and_calc(file_path, is_parquet):
+    if is_parquet:
+        df = pd.read_parquet(file_path)
+    else:
+        df = pd.read_csv(file_path, low_memory=False)
+    
+    # auto detect date column
+    date_col = next((c for c in df.columns if c.lower() == 'date'), None)
+    if date_col:
+        df['date'] = pd.to_datetime(df[date_col])
+    else:
+        df['date'] = pd.to_datetime(df.iloc[:,0])
 
-source = st.sidebar.radio("Source", ["Upload Parquet (Recommended)", "Upload CSV", "Google Drive Parquet"])
+    # HITUNG SEMUA KPI NUM/DEN - INI YANG KURANG TADI
+    for kpi_label, formula in KPI_FORMULA.items():
+        if "/" in formula:
+            num, den = [x.strip() for x in formula.split("/")]
+            if num in df.columns and den in df.columns:
+                df[kpi_label] = df[num] / df[den].replace(0, pd.NA)
+            else:
+                # fallback
+                for fb in KPI_FALLBACK.get(kpi_label, []):
+                    if fb in df.columns:
+                        df[kpi_label] = df[fb]
+                        break
+        else:
+            if formula in df.columns:
+                df[kpi_label] = df[formula]
+            else:
+                for fb in KPI_FALLBACK.get(kpi_label, []):
+                    if fb in df.columns:
+                        df[kpi_label] = df[fb]
+                        break
+    return df
 
 df = None
-con = duckdb.connect()
-
-@st.cache_data(show_spinner=True, ttl=3600)
-def load_full_parquet(file_path):
-    df = pd.read_parquet(file_path)
-    df['date'] = pd.to_datetime(df['date'])
-    return df
-
-@st.cache_data(show_spinner=True, ttl=3600)
-def load_full_csv(file_path):
-    # read with all columns
-    df = pd.read_csv(file_path, low_memory=False)
-    df['date'] = pd.to_datetime(df['date'])
-    return df
-
-if source == "Upload Parquet (Recommended)":
-    up = st.file_uploader("Upload .parquet (full KPI, ~60MB)", type=["parquet"])
+if source == "Upload Parquet":
+    up = st.file_uploader("Upload .parquet", type=["parquet"])
     if up:
-        with open("temp.parquet","wb") as f:
-            f.write(up.getbuffer())
-        df = load_full_parquet("temp.parquet")
+        with open("temp.parquet","wb") as f: f.write(up.getbuffer())
+        df = load_and_calc("temp.parquet", True)
 elif source == "Upload CSV":
-    up = st.file_uploader("Upload .csv (200MB+ akan lambat)", type=["csv"])
+    up = st.file_uploader("Upload .csv", type=["csv"])
     if up:
-        with open("temp.csv","wb") as f:
-            f.write(up.getbuffer())
-        df = load_full_csv("temp.csv")
-elif source == "Google Drive Parquet":
-    link = st.text_input("Paste Google Drive link parquet full")
+        with open("temp.csv","wb") as f: f.write(up.getbuffer())
+        df = load_and_calc("temp.csv", False)
+else:
+    link = st.text_input("GDrive Link (parquet)")
     if link:
         import gdown
-        file_id = link.split('/d/')[1].split('/')[0] if '/d/' in link else link.split('id=')[1].split('&')[0]
-        gdown.download(f"https://drive.google.com/uc?id={file_id}", "gdrive.parquet", quiet=False)
-        df = load_full_parquet("gdrive.parquet")
+        fid = link.split('/d/')[1].split('/')[0] if '/d/' in link else link.split('id=')[1].split('&')[0]
+        gdown.download(f"https://drive.google.com/uc?id={fid}", "gdrive.parquet", quiet=False)
+        df = load_and_calc("gdrive.parquet", True)
 
 if df is None:
-    st.info("Upload file full KPI dulu. Dashboard ini support SEMUA kolom dari header kamu.")
-    st.markdown("""
-    ### Kenapa tetap bisa online walau semua KPI?
-
-    1.  **CSV 200MB = Parquet ~65MB** (pakai `zstd`). Masih di bawah limit GitHub Release (2GB) dan masih bisa di-load di Streamlit Cloud.
-    2.  **DuckDB**: Filter Tower/Band/Sector tidak perlu load semua ke RAM, query langsung di file.
-    3.  **GitHub Release**: Jangan push ke repo, tapi upload parquet ke **Release assets**. Link release bisa dibaca dashboard online.
-
-    **Workflow final untuk kamu:**
-    ```bash
-    # 1. Convert sekali
-    python -c "import pandas as pd; df=pd.read_csv('data.csv'); df.to_parquet('full.parquet', compression='zstd')"
-
-    # 2. Buat GitHub Release
-    # Repo -> Releases -> New -> Upload full.parquet
-
-    # 3. Dashboard online akan baca dari Release URL, user tetap bisa ganti-ganti semua KPI
-    ```
-    """)
+    st.info("Upload file dulu. Dashboard ini sudah fix untuk semua KPI request kamu.")
     st.stop()
 
-con.register('full_table', df)
+con = duckdb.connect()
+con.register('t', df)
 
-# ========== FILTERS ==========
-st.sidebar.header("🎛️ Slicers (Sesuai request)")
-tower_sel = st.sidebar.multiselect("Tower ID", sorted(df['tower'].dropna().unique()) if 'tower' in df.columns else [])
-band_sel = st.sidebar.multiselect("Band", sorted(df['Band'].dropna().unique()) if 'Band' in df.columns else [])
-sector_sel = st.sidebar.multiselect("Sector", sorted(df['Sector'].dropna().unique()) if 'Sector' in df.columns else [])
-cell_sel = st.sidebar.multiselect("Cellname", sorted(df['cellname'].dropna().unique())[:100] if 'cellname' in df.columns else [], help="Limit 100 untuk performa")
+# ========== 3. SLICER LENGKAP SESUAI REQUEST ==========
+st.sidebar.header("🎛️ Slicer Filter")
+# FIX: handling single tuple bug
+def make_filter(col_name, selected):
+    if not selected:
+        return None
+    if len(selected) == 1:
+        if isinstance(selected[0], (int, float)):
+            return f'"{col_name}" = {selected[0]}'
+        else:
+            return f'"{col_name}" = \'{selected[0]}\''
+    else:
+        # duckdb needs list
+        vals = ", ".join([f"'{x}'" if isinstance(x, str) else str(x) for x in selected])
+        return f'"{col_name}" IN ({vals})'
 
-# KPI Selector dengan grouping
-selected_group = st.sidebar.selectbox("KPI Group", list(KPI_GROUPS.keys()))
-kpi_col = st.sidebar.selectbox(f"KPI di {selected_group}", KPI_GROUPS[selected_group])
+tower_opts = sorted(df['tower'].dropna().unique().tolist()) if 'tower' in df.columns else []
+band_opts = sorted(df['Band'].dropna().unique().tolist()) if 'Band' in df.columns else []
+sector_opts = sorted(df['Sector'].dropna().unique().tolist()) if 'Sector' in df.columns else []
+cellname_opts = sorted(df['cellname'].dropna().unique().tolist())[:500] if 'cellname' in df.columns else []
+lcell_opts = sorted(df['Local Cell ID'].dropna().unique().tolist()) if 'Local Cell ID' in df.columns else []
 
-if kpi_col not in df.columns:
-    st.error(f"Kolom {kpi_col} tidak ada di file. Kolom tersedia: {df.columns.tolist()[:10]}...")
-    st.stop()
+tower_sel = st.sidebar.multiselect("Tower ID", tower_opts)
+sector_sel = st.sidebar.multiselect("Sector", sector_opts)
+band_sel = st.sidebar.multiselect("Band", band_opts)
+cellname_sel = st.sidebar.multiselect("Cellname", cellname_opts)
+lcell_sel = st.sidebar.multiselect("Local Cell ID", lcell_opts)
 
-# Build query
-where_clauses = []
-if tower_sel:
-    where_clauses.append(f"tower IN {tuple(tower_sel)}" if len(tower_sel)>1 else f"tower = '{tower_sel[0]}'")
-if band_sel:
-    where_clauses.append(f"Band IN {tuple(band_sel)}" if len(band_sel)>1 else f"Band = '{band_sel[0]}'")
-if sector_sel:
-    where_clauses.append(f"Sector IN {tuple(sector_sel)}" if len(sector_sel)>1 else f"Sector = {sector_sel[0]}")
-if cell_sel:
-    where_clauses.append(f"cellname IN {tuple(cell_sel)}" if len(cell_sel)>1 else f"cellname = '{cell_sel[0]}'")
+kpi_selected = st.sidebar.selectbox("Pilih KPI Chart", list(KPI_FORMULA.keys()), index=0)
 
-where_sql = " AND ".join(where_clauses)
-if where_sql:
-    where_sql = "WHERE " + where_sql
+filters = []
+for col, sel in [("tower", tower_sel), ("Sector", sector_sel), ("Band", band_sel), ("cellname", cellname_sel), ("Local Cell ID", lcell_sel)]:
+    f = make_filter(col, sel)
+    if f: filters.append(f)
 
-# ========== CHARTS ==========
-query_daily = f"SELECT date::DATE as d, AVG(\"{kpi_col}\") as val FROM full_table {where_sql} GROUP BY d ORDER BY d"
-daily = con.execute(query_daily).df()
+where_sql = f"WHERE {' AND '.join(filters)}" if filters else ""
 
-st.subheader(f"Trend - {kpi_col}")
-fig = px.line(daily, x='d', y='val', markers=True, template="plotly_white")
-fig.update_layout(hovermode="x unified", height=450)
+# ========== 4. CHART LINE/AREA DINAMIS ==========
+st.subheader(f"📈 Trend Harian - {kpi_selected}")
+
+chart_type = st.radio("Chart Type", ["Line", "Area", "Line + Area"], horizontal=True)
+
+daily = con.execute(f'SELECT date::DATE as d, AVG("{kpi_selected}") as val FROM t {where_sql} GROUP BY d ORDER BY d').df()
+
+fig = go.Figure()
+if chart_type in ["Line", "Line + Area"]:
+    fig.add_trace(go.Scatter(x=daily['d'], y=daily['val'], mode='lines+markers', name=kpi_selected, line=dict(width=3)))
+if chart_type in ["Area", "Line + Area"]:
+    fig.add_trace(go.Scatter(x=daily['d'], y=daily['val'], fill='tozeroy', name=f"{kpi_selected} Area", opacity=0.35))
+
+fig.update_layout(template="plotly_white", hovermode="x unified", height=450, title=f"{kpi_selected} - Filter: {len(daily)} hari")
 st.plotly_chart(fig, use_container_width=True)
 
-# Multi-KPI comparison (optional)
-st.subheader("Bandingkan Beberapa KPI Sekaligus")
-multi_kpis = st.multiselect("Pilih beberapa KPI untuk 1 chart", KPI_GROUPS[selected_group], default=[kpi_col])
-if len(multi_kpis) > 1:
-    # query multiple avg
-    select_avgs = ", ".join([f"AVG(\"{k}\") as \"{k}\"" for k in multi_kpis])
-    q_multi = f"SELECT date::DATE as d, {select_avgs} FROM full_table {where_sql} GROUP BY d ORDER BY d"
-    multi_df = con.execute(q_multi).df()
-    fig_multi = px.line(multi_df, x='d', y=multi_kpis, template="plotly_white")
-    st.plotly_chart(fig_multi, use_container_width=True)
+# ========== 5. TABEL PERBANDINGAN FIX - D-7 WPC VS WPC & D-7 VS LAST ==========
+st.subheader("📊 Tabel Perbandingan (D-7 WPC vs WPC Date, D-7 vs Date Terakhir)")
 
-# ========== WPC TABLE ==========
-st.subheader("Tabel Perbandingan D-7 vs Date")
-wpc_date = st.sidebar.date_input("WPC Date", df['date'].max() - timedelta(days=7))
-last_date = st.sidebar.date_input("Last Date", df['date'].max())
+c1, c2 = st.columns(2)
+with c1:
+    wpc_date = st.date_input("WPC Date", df['date'].max() - timedelta(days=7))
+with c2:
+    last_date = st.date_input("Date Terakhir", df['date'].max())
 
 def get_val(target):
-    q = f"SELECT AVG(\"{kpi_col}\") FROM full_table WHERE date::DATE = '{target}'"
+    q = f'SELECT AVG("{kpi_selected}") FROM t WHERE date::DATE = \'{target}\''
     if where_sql:
-        q = f"SELECT AVG(\"{kpi_col}\") FROM full_table {where_sql} AND date::DATE = '{target}'"
+        q = f'SELECT AVG("{kpi_selected}") FROM t {where_sql} AND date::DATE = \'{target}\''
     try:
         return con.execute(q).fetchone()[0]
     except:
-        return None
+        return 0
 
 wpc_d7 = pd.to_datetime(wpc_date) - timedelta(days=7)
 last_d7 = pd.to_datetime(last_date) - timedelta(days=7)
 
-v_wpc_d7 = get_val(wpc_d7.date())
-v_wpc = get_val(wpc_date)
-v_last_d7 = get_val(last_d7.date())
-v_last = get_val(last_date)
+v_wpc_d7 = get_val(wpc_d7.date()) or 0
+v_wpc = get_val(wpc_date) or 0
+v_last_d7 = get_val(last_d7.date()) or 0
+v_last = get_val(last_date) or 0
+
+def calc_delta(a,b):
+    delta = b - a
+    pct = (delta / a * 100) if a != 0 else 0
+    return delta, pct
+
+d1, p1 = calc_delta(v_wpc_d7, v_wpc)
+d2, p2 = calc_delta(v_last_d7, v_last)
 
 comp = pd.DataFrame([
-    {"Periode":"WPC D-7 vs WPC Date", "Date A":str(wpc_d7.date()), "Val A":v_wpc_d7, "Date B":str(wpc_date), "Val B":v_wpc, "Delta": (v_wpc - v_wpc_d7) if v_wpc and v_wpc_d7 else 0},
-    {"Periode":"D-7 vs Last Date", "Date A":str(last_d7.date()), "Val A":v_last_d7, "Date B":str(last_date), "Val B":v_last, "Delta": (v_last - v_last_d7) if v_last and v_last_d7 else 0},
+    {"Perbandingan": "D-7 WPC vs WPC Date", "Date A": str(wpc_d7.date()), "Value A": round(v_wpc_d7,3), "Date B": str(wpc_date), "Value B": round(v_wpc,3), "Delta": round(d1,3), "Delta %": round(p1,2)},
+    {"Perbandingan": "D-7 vs Date Terakhir", "Date A": str(last_d7.date()), "Value A": round(v_last_d7,3), "Date B": str(last_date), "Value B": round(v_last,3), "Delta": round(d2,3), "Delta %": round(p2,2)},
 ])
-st.dataframe(comp, use_container_width=True)
+
+st.dataframe(comp, use_container_width=True, hide_index=True)
+
+m1, m2 = st.columns(2)
+m1.metric(f"{kpi_selected} WPC", f"{round(v_wpc,2)}", f"{round(d1,2)} ({round(p1,2)}%)")
+m2.metric(f"{kpi_selected} Last", f"{round(v_last,2)}", f"{round(d2,2)} ({round(p2,2)}%)")
+
+st.download_button("Download Comparison CSV", comp.to_csv(index=False), "wpc_comparison.csv")
